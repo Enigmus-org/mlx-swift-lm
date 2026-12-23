@@ -644,13 +644,14 @@ public final class ChatSession {
         /// A copy of this cache paired with `history`, a transcript it was not built from.
         ///
         /// Equal tokens prove equal cache contents only for text: a media
-        /// placeholder renders the same tokens for different pixels. A
-        /// transcript with media on either side therefore starts cold, and
-        /// nothing is copied.
+        /// placeholder renders the same tokens for different pixels. Unless
+        /// both transcripts carry the same image files, one with media on
+        /// either side therefore starts cold, and nothing is copied.
         func replacingTranscript(with history: [Chat.Message]) -> Cache {
             guard case .kvcache(let stored) = self,
                 let conversation = stored.conversation,
-                !conversation.messages.carriesMedia, !history.carriesMedia
+                let imageFiles = conversation.messages.imageFiles,
+                imageFiles == history.imageFiles
             else {
                 return .history(history)
             }
@@ -693,8 +694,8 @@ public final class ChatSession {
 
         /// `promptCache` paired with `transcript`, a conversation it was not built from.
         ///
-        /// The pairing follows ``replacingTranscript(with:)``: the cache is reused only as far as
-        /// the rendered prompt reproduces its tokens, and a transcript with media starts cold.
+        /// As in ``replacingTranscript(with:)``, the cache is reused only as far as the rendered
+        /// prompt reproduces its tokens. A transcript with media starts cold.
         /// Without tokens there is nothing to match, so the cache continues as a fragment, which
         /// only a session holding no transcript can do.
         static func adopting(
@@ -2788,7 +2789,8 @@ public final class ChatSession {
     ///
     /// A transcript with images, videos or audios, in either session, starts from an empty
     /// cache: their placeholder tokens are the same for different media, so they cannot
-    /// prove the cached prefix matches.
+    /// prove the cached prefix matches. The exception is two transcripts whose only media
+    /// are images with the same URLs, in the same order. Do not change those files.
     ///
     /// The new session copies this session's configuration, which can be changed before it
     /// responds. A response in progress finishes before the cache is copied.
@@ -3029,5 +3031,19 @@ extension [Chat.Message] {
     /// carries any cannot be matched to a cache token by token.
     fileprivate var carriesMedia: Bool {
         contains { !$0.images.isEmpty || !$0.videos.isEmpty || !$0.audios.isEmpty }
+    }
+
+    /// The URLs of the images, in order, or `nil` when a message carries media without an
+    /// identity to compare.
+    fileprivate var imageFiles: [URL]? {
+        var files = [URL]()
+        for message in self {
+            guard message.videos.isEmpty, message.audios.isEmpty else { return nil }
+            for image in message.images {
+                guard case .url(let url) = image.source else { return nil }
+                files.append(url)
+            }
+        }
+        return files
     }
 }

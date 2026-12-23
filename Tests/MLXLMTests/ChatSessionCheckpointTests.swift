@@ -700,6 +700,30 @@ final class ChatSessionCheckpointTests: XCTestCase {
         XCTAssertEqual(model.encodedImages, 2)
     }
 
+    func testAForkResumesAfterAnImageOnlyWithTheSameFile() async throws {
+        let (session, model) = try makeImageSession()
+        let file = UserInput.Image.url(URL(filePath: "/image.png"))
+        let first = try await respond(session, to: firstQuestion, images: [file])
+        let firstPrompt = try render([("user", "<image>" + firstQuestion)])
+
+        func resume(with images: [UserInput.Image]) async throws -> Int {
+            let fork = await session.fork(history: [
+                .user(firstQuestion, images: images), .assistant(first.text),
+            ])
+            return try await respond(fork, to: "word").info.cachedPromptTokenCount
+        }
+
+        var cached = try await resume(with: [file])
+        XCTAssertEqual(cached, firstPrompt.count - 1)
+        XCTAssertEqual(model.encodedImages, 1)
+
+        for other in [UserInput.Image.url(URL(filePath: "/other.png")), image] {
+            cached = try await resume(with: [other])
+            XCTAssertEqual(cached, 0)
+        }
+        XCTAssertEqual(model.encodedImages, 3)
+    }
+
     func testAnImagePromptTheModelCannotSplitTakesNoCheckpoint() async throws {
         let (session, model) = try makeImageSession(splitsImages: false)
         _ = try await respond(session, to: firstQuestion, images: [image])
