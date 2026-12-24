@@ -122,8 +122,8 @@ struct PromptCacheTurn: Sendable {
     var usesSpeculativeDecoding: Bool = false
 
     /// The model can split a prepared input into a media-carrying suffix, so an
-    /// append-only media turn, or a rewind whose prompt carries media, has a way
-    /// to reuse the cached prefix. The session
+    /// append-only media turn, or a rewind or restore whose prompt carries media,
+    /// has a way to reuse the cached prefix. The session
     /// reports the capability here rather than the policy inspecting the model,
     /// which keeps the decision table free of MLX and session types.
     ///
@@ -190,6 +190,9 @@ struct PromptCacheState: Sendable {
     /// The length of a candidate checkpoint. Applying a restore must verify its
     /// token prefix and cache compatibility before reusing it.
     var checkpointLength: Int?
+
+    /// The speculative state can return to the candidate checkpoint with the main cache.
+    var speculativeStateFollowsCheckpoint = false
 }
 
 /// One reusability rule.
@@ -368,12 +371,14 @@ struct RestoreCheckpointRule: PromptCacheReuseRule {
             checkpointLength <= cache.cachedTokens.count,
             checkpointLength < turn.promptTokens.count,
             cache.mainCacheIsAligned,
-            // A restore returns the main cache only, so speculative state may
-            // follow it only when it is rebuilt from the prompt.
+            // A restore returns the main cache, so speculative state may follow it
+            // only when it returns with it or is rebuilt from the prompt.
             !turn.usesSpeculativeDecoding
-                || cache.speculativeReuseCapability == .rebuildableFromPrompt,
-            !turn.carriesNewMedia,
-            !turn.carriesPreparedMedia,
+                || cache.speculativeReuseCapability == .rebuildableFromPrompt
+                || cache.speculativeStateFollowsCheckpoint,
+            // As for a rewind, a turn with media resumes only through the model's split.
+            !turn.carriesNewMedia || turn.canSplitPreparedMedia,
+            !turn.carriesPreparedMedia || turn.canSplitPreparedMedia,
             !turn.carriesAttentionMask,
             turn.promptTokens.starts(with: cache.cachedTokens.prefix(checkpointLength))
         else {
