@@ -661,6 +661,25 @@ final class ChatSessionCheckpointTests: XCTestCase {
         XCTAssertEqual(cold.info.cachedPromptTokenCount, 0)
     }
 
+    func testAForkThatReplaysARejectedCallResumesBeforeIt() async throws {
+        tokenizer = ScriptedTokenizer(
+            corpus: ["<tool_call>{"], template: ReasoningDroppingTemplate())
+        let (session, model) = try makeSession(reply: "<tool_call>{")
+        let rejected = try await respond(session, to: firstQuestion)
+        XCTAssertEqual(rejected.info.rejectedToolCallCount, 1)
+
+        let fork = await session.fork(
+            history: [.user(firstQuestion), .assistant("a <tool_call>{")])
+        model.clearForwards()
+        let next = try await respond(fork, to: "word")
+        let prefix = try render([("user", firstQuestion)]).count - 1
+        let prompt = try render([
+            ("user", firstQuestion), ("assistant", "a <tool_call>{"), ("user", "word"),
+        ])
+        XCTAssertEqual(next.info.cachedPromptTokenCount, prefix)
+        assertResumes(model, from: prefix, of: prompt)
+    }
+
     func testToolContinuationKeepsTheCheckpointBeforeTheFirstReply() async throws {
         let (session, model) = try makeSession(reply: "<think>\nreason\n</think>\n\nanswer")
         let first = try await respond(session, to: firstQuestion)
