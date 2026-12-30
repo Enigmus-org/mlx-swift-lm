@@ -300,11 +300,10 @@ public final class ChatSession {
             generatedTokens: [Int],
             processedTokenCount: Int
         ) -> Bool {
-            guard assistant.shouldRecord else {
-                // A cancelled or semantically empty generation has no
-                // assistant turn to replay. Its cache may nevertheless
-                // contain generated or lookahead tokens, so invalidate
-                // the ledger and rebuild from the retained messages.
+            guard assistant.ranToItsEnd else {
+                // A cut generation's cache may contain generated or lookahead
+                // tokens the ledger cannot name, so invalidate the ledger and
+                // rebuild from the retained messages.
                 cachedTokens.removeAll()
                 uncommittedTokens.removeAll()
                 checkpoints = .init()
@@ -327,6 +326,13 @@ public final class ChatSession {
                 cachedTokens.removeAll()
                 uncommittedTokens.removeAll()
                 checkpoints = .init()
+            }
+
+            guard assistant.shouldRecord else {
+                // An empty or rejected generation leaves no turn to replay, but its
+                // tokens are known, so a prompt that repeats them can still reuse them.
+                transcriptBuiltCache = false
+                return false
             }
 
             // A turn that produced only reasoning appends an empty assistant message.
@@ -491,11 +497,11 @@ public final class ChatSession {
         /// mid-thought, and replaying it would present the thought as complete.
         var openReasoning = ""
 
+        var ranToItsEnd: Bool { !wasTerminatedByConsumer && stopReason != .cancelled }
+
         var shouldRecord: Bool {
             (!content.isEmpty || !toolCalls.isEmpty || producedReasoning)
-                && rejectedToolCalls.isEmpty
-                && !wasTerminatedByConsumer
-                && stopReason != .cancelled
+                && rejectedToolCalls.isEmpty && ranToItsEnd
         }
 
         mutating func consume(_ item: Generation) {
