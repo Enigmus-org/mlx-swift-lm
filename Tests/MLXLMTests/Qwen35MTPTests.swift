@@ -501,6 +501,63 @@ struct Qwen35MTPMetalTests {
         #expect(iterator.passthroughReason == nil)
     }
 
+    /// A drafter keeps the caller's prefill chunks, across a checkpoint too, and still gets the
+    /// hidden state of every prompt row. The long prompt fills the drafter in several chunks.
+    @Test(arguments: [10, 600])
+    func testQwen35MTPKeepsThePrefillChunks(length: Int) throws {
+        final class ProgressLog: @unchecked Sendable {
+            var processed = [Int]()
+        }
+        let cfg = try JSONDecoder().decode(
+            MLXLLM.Qwen35TextConfiguration.self,
+            from: Data(
+                qwen35TextConfigJSON(mtpLayers: 1, hiddenLayers: 2, fullAttentionInterval: 2)
+                    .utf8))
+        let target = MLXLLM.Qwen35TextModel(cfg)
+        let drafter = MLXLLM.Qwen35MTPDraftModel(cfg)
+        eval(target, drafter)
+        let prompt = MLXArray((0 ..< length).map { Int32($0 * 7 % 16) })
+        let step = length * 2 / 5
+        let log = ProgressLog()
+
+        func prefill(_ prefill: PrefillParameters) throws -> LMOutput? {
+            var state = LMOutput.State()
+            state[mtpEmitFlagKey] = true
+            let result = try target.prepare(
+                LMInput(tokens: prompt), cache: try target.newCache(parameters: nil), state: state,
+                prefill: prefill)
+            guard case .logits(let output) = result else { return nil }
+            return output
+        }
+        let whole = try #require(
+            try prefill(PrefillParameters(stepSize: step, chunking: .unchunked)))
+        let chunked = try #require(try prefill(PrefillParameters(stepSize: step)))
+        let hidden = try [whole, chunked].map { try #require($0.state?[mtpLastHiddenStatesKey]) }
+        #expect(hidden.map(\.shape) == [[1, length, 16], [1, length, 16]])
+        #expect(allClose(hidden[1], hidden[0], atol: 1e-4).item(Bool.self))
+        #expect(chunked.logits.dim(1) == 1)
+        #expect(
+            allClose(chunked.logits, whole.logits[0..., (-1)..., 0...], atol: 1e-4).item(Bool.self))
+
+        var parameters = GenerateParameters(maxTokens: 12, temperature: 0)
+        parameters.prefill = PrefillParameters(
+            stepSize: step, progress: { processed, _ in log.processed.append(processed) })
+        var plain = try TokenIterator(
+            input: LMInput(tokens: prompt), model: target, parameters: parameters)
+        let expected = Array(AnyIterator { plain.next() })
+        log.processed.removeAll()
+        var speculative = try MTPSpeculativeTokenIterator(
+            input: LMInput(tokens: prompt), mainModel: target, drafter: drafter,
+            mainCacheStorage: KVCacheStorage(
+                try target.newCache(parameters: parameters), plan: try parameters.kvCachePlan()),
+            parameters: parameters, blockSize: 2, checkpointsAt: [length / 5])
+        #expect(log.processed.count > 2)
+        #expect(log.processed.last == length)
+        #expect(Array(AnyIterator { speculative.next() }) == expected)
+        #expect(speculative.proposedDraftTokens > 0)
+        #expect(speculative.passthroughReason == nil)
+    }
+
     /// A drafter that returns to an earlier boundary holds the cache of one that stopped there,
     /// so it drafts the same after the same suffix.
     @Test
