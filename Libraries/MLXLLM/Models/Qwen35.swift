@@ -1334,6 +1334,30 @@ public class Qwen35TextModel: Module, LLMModel, KVCacheDimensionProvider,
         forward(input, cache: cache, state: state, lastTokenOnly: true)
     }
 
+    /// With an MTP drafter, the hidden states of every prompt row and the logits of the last.
+    public func prepare(
+        _ input: LMInput, cache: [KVCache], state: LMOutput.State?, prefill: PrefillParameters
+    ) throws -> PrepareResult {
+        let tokens = input.text.tokens
+        let total = tokens.size
+        guard state?[mtpEmitFlagKey] == true, total > prefill.resolvedStepSize() else {
+            return try prepareInChunks(input, cache: cache, state: state, prefill: prefill)
+        }
+        var hidden = [MLXArray]()
+        let processed = try prefill.forEachChunk(total: total) { range in
+            hidden.append(model(tokens[.newAxis, range], cache: cache))
+            asyncEval(cache, hidden)
+        }
+        if processed > 0 { eval(cache) }
+        let output = self(input.text[.newAxis, processed...], cache: cache, state: state)
+        var outState = output.state
+        if let last = outState?[mtpLastHiddenStatesKey] {
+            outState?[mtpLastHiddenStatesKey] = concatenated(hidden + [last], axis: 1)
+        }
+        prefill.progress?(total, total)
+        return .logits(LMOutput(logits: output.logits, state: outState))
+    }
+
     private func forward(
         _ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?, lastTokenOnly: Bool
     ) -> LMOutput {
@@ -1491,6 +1515,8 @@ extension Qwen35TextModel: SpeculativeCacheRewindModel {
     public var maximumNativeTargetCacheRewind: Int { 1 }
 }
 
+extension Qwen35TextModel: MTPChunkedPromptPrefillModel {}
+
 // MARK: - Top-level Model
 
 public class Qwen35Model: Module, LLMModel, KVCacheDimensionProvider, InputOnlyEmbeddingsProviding {
@@ -1526,6 +1552,12 @@ public class Qwen35Model: Module, LLMModel, KVCacheDimensionProvider, InputOnlyE
         _ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?
     ) -> LMOutput {
         languageModel.nextTokenLogits(input, cache: cache, state: state)
+    }
+
+    public func prepare(
+        _ input: LMInput, cache: [KVCache], state: LMOutput.State?, prefill: PrefillParameters
+    ) throws -> PrepareResult {
+        try languageModel.prepare(input, cache: cache, state: state, prefill: prefill)
     }
 
     public func newCache(parameters: GenerateParameters?) throws -> [KVCache] {
@@ -1572,6 +1604,8 @@ extension Qwen35Model: ModelComponentsProviding {
 extension Qwen35Model: SpeculativeCacheRewindModel {
     public var maximumNativeTargetCacheRewind: Int { 1 }
 }
+
+extension Qwen35Model: MTPChunkedPromptPrefillModel {}
 
 // MARK: - Chat conventions
 

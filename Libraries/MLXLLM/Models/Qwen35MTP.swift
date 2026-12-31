@@ -151,8 +151,6 @@ public final class Qwen35MTPDraftModel: Module, ResumableMTPDrafterModel {
         state: inout MTPDrafterState,
         sampler: any LogitSampler
     ) {
-        let (targetEmbedTokens, lmHead) = targetEmbeddingAndHead(target)
-        let inputEmbedding = mtp.embedTokens ?? targetEmbedTokens
         let prompt = normalizedMTPTokenBatch(promptTokens)
         let bonus = normalizedMTPColumn(firstBonus)
         guard prompt.dim(-1) > 0 else { return }
@@ -160,12 +158,30 @@ public final class Qwen35MTPDraftModel: Module, ResumableMTPDrafterModel {
         let shifted = concatenated([prompt[0..., 1...], bonus], axis: 1)
         let hidden = targetHidden[0..., ..<shifted.dim(1), 0...]
         state.nextPosition = 0
-        let mtpHidden = mtp(
-            inputsEmbeds: inputEmbedding(shifted),
-            hiddenStates: hidden,
-            cache: state.cache,
-            positionOffset: 0)
-        state.nextPosition = shifted.dim(1)
+        extend(shifted, hidden: hidden, target: target, state: &state, sampler: sampler)
+    }
+
+    /// Append `tokens`, each with the target's hidden state before it, and seed the next draft.
+    /// In prefill chunks, so a long prompt never builds its whole attention at once.
+    private func extend(
+        _ tokens: MLXArray, hidden: MLXArray, target: any LanguageModel,
+        state: inout MTPDrafterState, sampler: any LogitSampler
+    ) {
+        let (targetEmbedTokens, lmHead) = targetEmbeddingAndHead(target)
+        let inputEmbedding = mtp.embedTokens ?? targetEmbedTokens
+        let total = tokens.dim(1)
+        let step = PrefillParameters.defaultStepSize
+        var mtpHidden = MLXArray()
+        for start in stride(from: 0, to: total, by: step) {
+            let range = start ..< min(start + step, total)
+            mtpHidden = mtp(
+                inputsEmbeds: inputEmbedding(tokens[0..., range]),
+                hiddenStates: hidden[0..., range, 0...],
+                cache: state.cache,
+                positionOffset: state.nextPosition)
+            state.nextPosition += range.count
+            if range.upperBound < total { asyncEval(state.cache) }
+        }
         state.seedHidden = mtpHidden[0..., (-1)..., 0...]
         state.seedToken = sampleMTPSeed(
             hidden: state.seedHidden!, targetEmbedTokens: targetEmbedTokens,
@@ -187,6 +203,10 @@ public final class Qwen35MTPDraftModel: Module, ResumableMTPDrafterModel {
             state: &state)
     }
 
+    public func rewindDrafterState(by count: Int, state: inout MTPDrafterState) -> Bool {
+        rewindShiftedMTPDrafterState(by: count, state: &state)
+    }
+
     public func resumeDrafterState(
         target: any LanguageModel,
         suffixTokens: MLXArray,
@@ -203,25 +223,15 @@ public final class Qwen35MTPDraftModel: Module, ResumableMTPDrafterModel {
             suffixTargetHidden.dim(1) >= suffixLength,
             targetBoundaryHidden.dim(1) == 1,
             state.proposalAppended == 0,
-            state.cache.allSatisfy({ $0.offset == state.nextPosition })
+            mtpDrafterCache(state.cache, endsAt: state.nextPosition)
         else { return false }
 
-        let (targetEmbedTokens, lmHead) = targetEmbeddingAndHead(target)
-        let inputEmbedding = mtp.embedTokens ?? targetEmbedTokens
         let tokens = concatenated(
             [suffix, normalizedMTPColumn(firstBonus)], axis: 1)
         let hiddens = concatenated(
             [targetBoundaryHidden, suffixTargetHidden[0..., ..<suffixLength, 0...]], axis: 1)
-        let mtpHidden = mtp(
-            inputsEmbeds: inputEmbedding(tokens), hiddenStates: hiddens,
-            cache: state.cache, positionOffset: state.nextPosition)
-        state.nextPosition += tokens.dim(1)
-        state.seedHidden = mtpHidden[0..., (-1)..., 0...]
-        state.seedToken = sampleMTPSeed(
-            hidden: state.seedHidden!, targetEmbedTokens: targetEmbedTokens,
-            lmHead: lmHead, sampler: sampler)
-        state.proposalAppended = 0
-        return state.cache.allSatisfy { $0.offset == state.nextPosition }
+        extend(tokens, hidden: hiddens, target: target, state: &state, sampler: sampler)
+        return mtpDrafterCache(state.cache, endsAt: state.nextPosition)
     }
 
     public func draftBlock(
