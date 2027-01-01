@@ -160,8 +160,6 @@ public final class Qwen35VLMNextNDraftModel: Module, ResumableMTPDrafterModel {
         guard let target = target as? Qwen35 else {
             fatalError("Qwen35VLMNextNDraftModel requires a Qwen35 VLM target")
         }
-        let targetEmbedTokens = target.languageModel.model.embedTokens
-        let inputEmbedding = mtp.embedTokens ?? targetEmbedTokens
         let prompt = normalizedMTPTokenBatch(promptTokens)
         let bonus = normalizedMTPColumn(firstBonus)
         guard prompt.dim(-1) > 0 else { return }
@@ -169,10 +167,32 @@ public final class Qwen35VLMNextNDraftModel: Module, ResumableMTPDrafterModel {
         let shifted = concatenated([prompt[0..., 1...], bonus], axis: 1)
         let hidden = targetHidden[0..., ..<shifted.dim(1), 0...]
         state.nextPosition = 0
-        let mtpHidden = mtp(
-            inputsEmbeds: inputEmbedding(shifted), hiddenStates: hidden,
-            cache: state.cache, positionOffset: 0, positionDeltas: positionDeltas)
-        state.nextPosition = shifted.dim(1)
+        extend(
+            shifted, hidden: hidden, target: target, positionDeltas: positionDeltas,
+            state: &state, sampler: sampler)
+    }
+
+    /// Append `tokens`, each with the target's hidden state before it, and seed the next draft.
+    /// In prefill chunks, so a long prompt never builds its whole attention at once.
+    private func extend(
+        _ tokens: MLXArray, hidden: MLXArray, target: Qwen35, positionDeltas: MLXArray?,
+        state: inout MTPDrafterState, sampler: any LogitSampler
+    ) {
+        let targetEmbedTokens = target.languageModel.model.embedTokens
+        let inputEmbedding = mtp.embedTokens ?? targetEmbedTokens
+        let total = tokens.dim(1)
+        let step = PrefillParameters.defaultStepSize
+        var mtpHidden = MLXArray()
+        for start in stride(from: 0, to: total, by: step) {
+            let range = start ..< min(start + step, total)
+            mtpHidden = mtp(
+                inputsEmbeds: inputEmbedding(tokens[0..., range]),
+                hiddenStates: hidden[0..., range, 0...],
+                cache: state.cache, positionOffset: state.nextPosition,
+                positionDeltas: positionDeltas)
+            state.nextPosition += range.count
+            if range.upperBound < total { asyncEval(state.cache) }
+        }
         state.seedHidden = mtpHidden[0..., (-1)..., 0...]
         state.seedToken = sampleMTPSeed(
             hidden: state.seedHidden!, targetEmbedTokens: targetEmbedTokens,
@@ -218,22 +238,13 @@ public final class Qwen35VLMNextNDraftModel: Module, ResumableMTPDrafterModel {
             mtpDrafterCache(state.cache, endsAt: state.nextPosition)
         else { return false }
 
-        let targetEmbedTokens = target.languageModel.model.embedTokens
-        let inputEmbedding = mtp.embedTokens ?? targetEmbedTokens
         let tokens = concatenated(
             [suffix, normalizedMTPColumn(firstBonus)], axis: 1)
         let hiddens = concatenated(
             [targetBoundaryHidden, suffixTargetHidden[0..., ..<suffixLength, 0...]], axis: 1)
-        let mtpHidden = mtp(
-            inputsEmbeds: inputEmbedding(tokens), hiddenStates: hiddens,
-            cache: state.cache, positionOffset: state.nextPosition,
-            positionDeltas: positionDeltas)
-        state.nextPosition += tokens.dim(1)
-        state.seedHidden = mtpHidden[0..., (-1)..., 0...]
-        state.seedToken = sampleMTPSeed(
-            hidden: state.seedHidden!, targetEmbedTokens: targetEmbedTokens,
-            lmHead: target.languageModel.lmHead, sampler: sampler)
-        state.proposalAppended = 0
+        extend(
+            tokens, hidden: hiddens, target: target, positionDeltas: positionDeltas,
+            state: &state, sampler: sampler)
         return mtpDrafterCache(state.cache, endsAt: state.nextPosition)
     }
 

@@ -1906,8 +1906,9 @@ public class Qwen35: Module, VLMModel, InputOnlyEmbeddingsProviding {
 
         let processed = try prefill.forEachChunk(total: remainderLength) { range in
             _ = forward(range)
+            // The chunk's hidden rows too: left lazy, each would hold its attention scores.
             if let typedCache {
-                asyncEval(typedCache)
+                asyncEval(typedCache, emittedHiddenStates)
             }
         }
         if processed > 0, let typedCache {
@@ -2045,6 +2046,9 @@ extension Qwen35: ModelComponentsProviding {
 extension Qwen35: SpeculativeCacheRewindModel {
     public var maximumNativeTargetCacheRewind: Int { 1 }
 }
+
+/// ``Qwen35/prepare(_:cache:state:prefill:)`` joins the hidden rows of every prompt chunk for an MTP drafter.
+extension Qwen35: MTPChunkedPromptPrefillModel {}
 
 extension Qwen35: PreparedInputSplitting {
 

@@ -503,18 +503,30 @@ struct Qwen35MTPMetalTests {
 
     /// A drafter keeps the caller's prefill chunks, across a checkpoint too, and still gets the
     /// hidden state of every prompt row. The long prompt fills the drafter in several chunks.
-    @Test(arguments: [10, 600])
-    func testQwen35MTPKeepsThePrefillChunks(length: Int) throws {
+    @Test(arguments: [false, true], [10, 600])
+    func testQwen35MTPKeepsThePrefillChunks(vision: Bool, length: Int) throws {
         final class ProgressLog: @unchecked Sendable {
             var processed = [Int]()
         }
-        let cfg = try JSONDecoder().decode(
-            MLXLLM.Qwen35TextConfiguration.self,
-            from: Data(
-                qwen35TextConfigJSON(mtpLayers: 1, hiddenLayers: 2, fullAttentionInterval: 2)
-                    .utf8))
-        let target = MLXLLM.Qwen35TextModel(cfg)
-        let drafter = MLXLLM.Qwen35MTPDraftModel(cfg)
+        let target: any LanguageModel
+        let drafter: any MTPDrafterModel
+        if vision {
+            let cfg = try JSONDecoder().decode(
+                MLXVLM.Qwen35Configuration.self,
+                from: Data(
+                    qwen35VLMConfigJSON(mtpLayers: 1, hiddenLayers: 2, fullAttentionInterval: 2)
+                        .utf8))
+            target = MLXVLM.Qwen35(cfg)
+            drafter = MLXVLM.Qwen35VLMNextNDraftModel(cfg)
+        } else {
+            let cfg = try JSONDecoder().decode(
+                MLXLLM.Qwen35TextConfiguration.self,
+                from: Data(
+                    qwen35TextConfigJSON(mtpLayers: 1, hiddenLayers: 2, fullAttentionInterval: 2)
+                        .utf8))
+            target = MLXLLM.Qwen35TextModel(cfg)
+            drafter = MLXLLM.Qwen35MTPDraftModel(cfg)
+        }
         eval(target, drafter)
         let prompt = MLXArray((0 ..< length).map { Int32($0 * 7 % 16) })
         let step = length * 2 / 5
